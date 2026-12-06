@@ -1,0 +1,9 @@
+.env
+accounts.csv
+.runtime/
+__pycache__/
+*.log
+mailboxes.json
+mailboxes.csv
+notes/
+samples/
