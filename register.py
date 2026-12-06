@@ -20,9 +20,31 @@ from typing import Any
 import httpx
 from playwright.async_api import Browser, Error as PlaywrightError, async_playwright
 
+from proxy_config import (
+    DEFAULT_EXTRACT_SCHEME,
+    browser_exit_ip,
+    browser_proxy_args,
+    fetch_extract_proxy,
+    mask_proxy,
+    playwright_proxy,
+    read_env,
+)
+
 
 ROOT = Path(__file__).resolve().parent
-RESULT_FIELDS = ("time", "email", "password", "username", "status", "client_key", "error")
+RESULT_FIELDS = (
+    "time",
+    "email",
+    "password",
+    "username",
+    "status",
+    "client_key",
+    "error",
+    "trial_status",
+    "trial_points",
+    "trial_balance",
+    "trial_error",
+)
 CODE_RE = re.compile(r"(?<!\d)(\d{6})(?!\d)")
 
 
@@ -48,6 +70,19 @@ ensure_writable_ssl_log()
 
 class RegisterError(RuntimeError):
     """可读的注册失败原因。"""
+
+
+def capcat_error_text(error: str) -> str:
+    """把 Capcat 组件返回的错误码翻译成可读原因。"""
+    if error == "rate_limited":
+        return "尝试次数过多（Capcat 对当前出口 IP 限流），请等待几分钟或更换代理出口后重试"
+    if error == "instr_blocked":
+        return "浏览器环境校验未通过（instr_blocked），请使用有头模式或更换网络"
+    if error == "request_timeout":
+        return "Capcat 请求超时，请稍后重试"
+    if error == "network_error":
+        return "Capcat 网络请求失败，请检查代理出口"
+    return error
 
 
 def env(name: str, default: str = "") -> str:
@@ -110,95 +145,91 @@ class Result:
     status: str
     client_key: str = ""
     error: str = ""
+    trial_status: str = ""
+    trial_points: int = 0
+    trial_balance: int = 0
+    trial_error: str = ""
 
 
-class ICloudMail:
-    def __init__(self, token: str, account_id: str = "", base_url: str = "https://icloud.22y.uk", proxy: str = ""):
-        if not token:
-            raise RegisterError("请先在 .env 设置 ICLOUD_API_TOKEN")
-        self.account_id = account_id
+class PickupMail:
+    """通过邮箱的取件地址读取邮件摘要；验证码在主题/预览中即可提取。"""
+
+    def __init__(self, pickup_url: str, proxy: str = ""):
+        url = str(pickup_url or "").strip()
+        if not url:
+            raise RegisterError("该邮箱没有取件地址，请先在邮箱清单中导入 pickup_url")
+        self.pickup_url = url
+        self._used_message_keys: set[tuple[str, str]] = set()
         self.http = httpx.AsyncClient(
-            base_url=base_url.rstrip("/") + "/",
-            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
             proxy=proxy or None,
             timeout=45,
             follow_redirects=True,
+            headers={"Accept": "application/json"},
         )
 
     async def close(self) -> None:
         await self.http.aclose()
 
-    async def request(self, method: str, path: str, **kwargs: Any) -> Any:
+    async def messages(self) -> list[dict[str, Any]]:
         try:
-            response = await self.http.request(method, path, **kwargs)
+            response = await self.http.get(self.pickup_url)
         except httpx.HTTPError as exc:
-            raise RegisterError(f"iCloud 网络请求失败：{exc}") from exc
+            raise RegisterError(f"取件地址请求失败：{exc}") from exc
         try:
             payload = response.json()
         except ValueError as exc:
-            raise RegisterError(f"iCloud 返回非 JSON（HTTP {response.status_code}）") from exc
+            raise RegisterError(f"取件地址返回非 JSON（HTTP {response.status_code}）") from exc
         if not response.is_success or payload.get("success") is not True:
             message = payload.get("message") or f"HTTP {response.status_code}"
-            raise RegisterError(f"iCloud 接口失败：{message}")
-        return payload.get("data")
+            raise RegisterError(f"取件地址读取失败：{message}")
+        return (payload.get("data") or {}).get("messages") or []
 
-    async def select_account(self) -> str:
-        if self.account_id:
-            return self.account_id
-        accounts = await self.request("GET", "api/accounts")
-        if not accounts:
-            raise RegisterError("iCloud 管理台没有 Apple 账号，请先在网页中添加")
-        self.account_id = str(accounts[0]["id"])
-        return self.account_id
+    async def snapshot_message_keys(self, alias: str = "") -> set[tuple[str, str]]:
+        """记录发码前已有的邮件标识，避免后续误读旧验证码。"""
+        messages = await self.messages()
+        return {key for message in messages if (key := message_key(message)) is not None}
 
-    async def create_alias(self, label: str) -> str:
-        data = await self.request("POST", "api/create", json={"account_id": self.account_id, "label": label})
-        email = str(data.get("email", "")).strip().lower()
-        if not email:
-            raise RegisterError(f"iCloud 创建别名成功但没有邮箱字段：{data}")
-        return email
+    def _mark_used(self, message: dict[str, Any]) -> None:
+        key = message_key(message)
+        if key is not None:
+            self._used_message_keys.add(key)
 
-    async def inbox(self, alias: str) -> list[dict[str, Any]]:
-        data = await self.request(
-            "GET",
-            "api/inbox",
-            params={"account_id": self.account_id, "alias": alias, "limit": 20, "days": 2, "folder": "all"},
-        )
-        return data.get("messages") or []
-
-    async def wait_code(self, alias: str, sent_after: float, timeout: int = 150) -> str:
+    async def wait_code(
+        self,
+        alias: str,
+        sent_after: float,
+        timeout: int = 150,
+        *,
+        exclude_keys: set[tuple[str, str]] | None = None,
+    ) -> str:
         deadline = time.monotonic() + timeout
-        seen_without_body: set[tuple[str, str]] = set()
+        ignored_keys = set(exclude_keys or ()) | self._used_message_keys
         while time.monotonic() < deadline:
-            messages = await self.inbox(alias)
-            fresh: list[dict[str, Any]] = []
-            for message in messages:
-                # 新别名通常没有旧信；存在时间字段时只接收发码之后的新信。
+            for message in await self.messages():
+                key = message_key(message)
+                if key is not None and key in ignored_keys:
+                    continue
+                # 新账号通常没有旧信；存在时间字段时只接收发码之后的新信。
                 stamp = message.get("date") or message.get("received_at") or message.get("created_at")
                 if stamp and not message_is_new(stamp, sent_after):
                     continue
                 code = extract_code(message)
                 if code:
+                    self._mark_used(message)
                     return code
-                fresh.append(message)
-
-            need_body = []
-            for message in fresh:
-                uid = str(message.get("uid") or message.get("id") or "")
-                folder = str(message.get("folder") or "INBOX")
-                if uid and (uid, folder) not in seen_without_body:
-                    seen_without_body.add((uid, folder))
-                    need_body.append({"uid": message.get("uid", uid), "folder": folder})
-            if need_body:
-                data = await self.request(
-                    "POST", "api/messages", json={"account_id": self.account_id, "messages": need_body[:20]}
-                )
-                for message in data.get("messages") or []:
-                    code = extract_code(message)
-                    if code:
-                        return code
             await asyncio.sleep(3)
-        raise RegisterError(f"等待 {alias} 的注册验证码超时（{timeout} 秒）")
+        raise RegisterError(f"等待 {alias} 的验证码超时（{timeout} 秒）")
+
+
+def message_key(message: dict[str, Any]) -> tuple[str, str] | None:
+    uid = str(message.get("uid") or message.get("id") or "").strip()
+    if uid:
+        return (str(message.get("folder") or "INBOX"), uid)
+    stamp = str(message.get("date") or message.get("received_at") or message.get("created_at") or "").strip()
+    subject = str(message.get("subject") or "").strip()
+    if stamp or subject:
+        return (stamp, subject)
+    return None
 
 
 def message_is_new(stamp: Any, sent_after: float) -> bool:
@@ -281,14 +312,23 @@ class YesCaptcha:
 
 
 async def find_chromium() -> str | None:
-    paths = [
-        Path(os.getenv("LOCALAPPDATA", "")) / "ms-playwright",
+    paths: list[Path] = []
+    if local := os.getenv("LOCALAPPDATA"):
+        paths.append(Path(local) / "ms-playwright")
+    paths.extend([
         Path.home() / ".cache/ms-playwright",
-    ]
+        Path.home() / "Library/Caches/ms-playwright",
+    ])
     candidates = []
     for root in paths:
+        if not root.is_dir():
+            continue
         candidates.extend(root.glob("chromium-*/chrome-win*/chrome.exe"))
         candidates.extend(root.glob("chromium-*/chrome-linux*/chrome"))
+        candidates.extend(
+            root.glob("chromium-*/chrome-mac*/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing")
+        )
+        candidates.extend(root.glob("chromium-*/chrome-mac*/Chromium.app/Contents/MacOS/Chromium"))
     return str(max(candidates, key=lambda p: p.stat().st_mtime)) if candidates else None
 
 
@@ -314,7 +354,7 @@ async def get_captcha_token(browser: Browser, base_url: str, timeout: int = 90) 
             if token:
                 return str(token)
             if error:
-                raise RegisterError(f"Capcat 人机验证失败：{error}；可更换网络、用有头模式或换浏览器配置重试")
+                raise RegisterError(f"Capcat 人机验证失败：{capcat_error_text(error)}；可更换网络、用有头模式或换浏览器配置重试")
             await asyncio.sleep(1)
         raise RegisterError("Capcat 人机验证超时")
     except PlaywrightError as exc:
@@ -346,7 +386,7 @@ async def browser_captcha_page(browser: Browser, base_url: str, timeout: int = 9
             if token:
                 return page, str(token)
             if error:
-                raise RegisterError(f"Capcat 人机验证失败：{error}；可更换网络、用有头模式或换浏览器配置重试")
+                raise RegisterError(f"Capcat 人机验证失败：{capcat_error_text(error)}；可更换网络、用有头模式或换浏览器配置重试")
             await asyncio.sleep(1)
         raise RegisterError("Capcat 人机验证超时")
     except Exception:
@@ -354,8 +394,10 @@ async def browser_captcha_page(browser: Browser, base_url: str, timeout: int = 9
         raise
 
 
-async def browser_api(page: Any, method: str, path: str, payload: dict[str, Any] | None = None) -> Any:
-    """在注册页面上执行与官网一致的 fetch，Cookie/CSRF/Origin 均由浏览器处理。"""
+async def browser_fetch(
+    page: Any, method: str, path: str, payload: dict[str, Any] | None = None
+) -> tuple[int, dict[str, Any]]:
+    """在页面同源会话中执行 fetch，返回原始状态码与 JSON，便于调用方区分错误码。"""
     result = await page.evaluate(
         """async ({method, path, payload}) => {
             const readCsrf = () => document.cookie.match(/(?:^|;\\s*)yc_csrf=([^;]+)/)?.[1] || '';
@@ -377,9 +419,17 @@ async def browser_api(page: Any, method: str, path: str, payload: dict[str, Any]
         data = json.loads(result["body"]) if result["body"] else {}
     except json.JSONDecodeError:
         data = {}
-    if not 200 <= result["status"] < 300:
+    return int(result["status"]), data
+
+
+async def browser_api(page: Any, method: str, path: str, payload: dict[str, Any] | None = None) -> Any:
+    """在注册页面上执行与官网一致的 fetch，Cookie/CSRF/Origin 均由浏览器处理。"""
+    status, data = await browser_fetch(page, method, path, payload)
+    if not 200 <= status < 300:
         error = data.get("error") or {}
-        raise RegisterError(f"YesCaptcha {path}：{error.get('code') or result['status']}")
+        params = error.get("params")
+        detail = f" {params}" if params else ""
+        raise RegisterError(f"YesCaptcha {path}：{error.get('code') or status}{detail}")
     return data
 
 
@@ -396,9 +446,21 @@ async def solve_captcha_on_page(page: Any, timeout: int = 90) -> str:
         if token:
             return str(token)
         if error:
-            raise RegisterError(f"Capcat 验证失败：{error}")
+            raise RegisterError(f"Capcat 验证失败：{capcat_error_text(error)}")
         await asyncio.sleep(1)
     raise RegisterError("Capcat 验证超时")
+
+
+def _client_key_from(data: dict[str, Any]) -> str:
+    key = data.get("client_key") or data.get("clientKey") or data.get("key") or ""
+    if isinstance(key, dict):
+        key = key.get("client_key") or key.get("key") or ""
+    return str(key)
+
+
+async def read_client_key(page: Any) -> str:
+    """已登录会话直接读取 ClientKey；注册接口通常也会建立会话。"""
+    return _client_key_from(await browser_api(page, "GET", "/key"))
 
 
 async def browser_login(page: Any, email: str, password: str, mail: Any, timeout: int = 150) -> str:
@@ -427,31 +489,42 @@ async def browser_login(page: Any, email: str, password: str, mail: Any, timeout
                 if token:
                     break
                 if error:
-                    raise RegisterError(f"登录页 Capcat 验证失败：{error}")
+                    raise RegisterError(f"登录页 Capcat 验证失败：{capcat_error_text(error)}")
                 await asyncio.sleep(1)
             else:
                 raise RegisterError("登录页 Capcat 验证超时")
+        before_keys = await mail.snapshot_message_keys(email) if hasattr(mail, "snapshot_message_keys") else set()
         sent_after = time.time()
         data = await browser_api(
             login_page, "POST", "/auth/login",
             {"email": email, "password": password, "captcha_token": token, "lang": "zh"},
         )
         if data.get("stage") != "full":
-            code = await mail.wait_code(email, sent_after, timeout)
+            code = await mail.wait_code(email, sent_after, timeout, exclude_keys=before_keys)
             await browser_api(login_page, "POST", "/auth/login/verify", {"code": code})
-        key_data = await browser_api(login_page, "GET", "/key")
-        key = key_data.get("client_key") or key_data.get("clientKey") or key_data.get("key") or ""
-        if isinstance(key, dict):
-            key = key.get("client_key") or key.get("key") or ""
+        key = _client_key_from(await browser_api(login_page, "GET", "/key"))
         if not key:
             raise RegisterError("登录成功，但响应中没有 ClientKey")
-        return str(key)
+        return key
     finally:
         pass
 
 
 def save_result(result: Result, path: Path) -> None:
     exists = path.exists() and path.stat().st_size > 0
+    if exists:
+        with path.open("r", newline="", encoding="utf-8-sig") as file:
+            reader = csv.DictReader(file)
+            current_fields = tuple(reader.fieldnames or ())
+            rows = list(reader)
+        if current_fields != RESULT_FIELDS:
+            # 新版本增加了试用点数等列：按新表头重写已有记录，避免追加行错位。
+            with path.open("w", newline="", encoding="utf-8-sig") as file:
+                writer = csv.DictWriter(file, fieldnames=RESULT_FIELDS, extrasaction="ignore")
+                writer.writeheader()
+                for row in rows:
+                    writer.writerow({field: row.get(field, "") for field in RESULT_FIELDS})
+            exists = True
     with path.open("a", newline="", encoding="utf-8-sig") as file:
         writer = csv.DictWriter(file, fieldnames=RESULT_FIELDS)
         if not exists:
@@ -459,41 +532,84 @@ def save_result(result: Result, path: Path) -> None:
         writer.writerow(asdict(result))
 
 
-async def register_one(mail: ICloudMail, browser: Browser, args: argparse.Namespace) -> Result:
+async def register_one(browser: Browser, args: argparse.Namespace, mailbox: dict[str, Any], proxy: str = "") -> Result:
     now = datetime.now().astimezone().isoformat(timespec="seconds")
     username = "yc" + "".join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(12))
     password = make_password()
-    email = await mail.create_alias("YesCaptcha " + username)
+    email = str(mailbox.get("email") or "").strip().lower()
+    proxy_server = proxy or args.yescaptcha_proxy
+    mail = PickupMail(str(mailbox.get("pickup_url") or ""), args.icloud_proxy)
     result = Result(now, email, password, username, "created_alias")
+    page: Any = None
     try:
-        token = await get_captcha_token(browser, args.yescaptcha_url, args.captcha_timeout)
-        yc = YesCaptcha(args.yescaptcha_url, args.yescaptcha_proxy)
-        try:
-            sent_after = time.time()
-            await yc.send_code(email, token)
-            result.status = "code_sent"
-            print(f"[*] 验证码已发送至 {email}，等待收件……", flush=True)
-            code = await mail.wait_code(email, sent_after, args.mail_timeout)
-            # 与官网行为一致：提交时复用本次 Capcat token。
-            await yc.register(email, code, username, password, token)
-            result.status = "registered"
-            if args.fetch_key:
-                await yc.login(email, password)
-                result.client_key = await yc.client_key()
-                result.status = "registered_with_key"
-        finally:
-            await yc.close()
+        page, token = await browser_captcha_page(browser, args.yescaptcha_url, args.captcha_timeout)
+        before_keys = await mail.snapshot_message_keys(email)
+        sent_after = time.time()
+        await browser_api(page, "POST", "/auth/send-code", {"email": email, "action": "register", "captcha_token": token})
+        result.status = "code_sent"
+        print(f"[*] 验证码已发送至 {email}，等待收件……", flush=True)
+        code = await mail.wait_code(email, sent_after, args.mail_timeout, exclude_keys=before_keys)
+        # 与官网行为一致：提交时复用本次 Capcat token。
+        await browser_api(
+            page,
+            "POST",
+            "/auth/register",
+            {"email": email, "code": code, "username": username, "password": password, "captcha_token": token, "lang": "zh"},
+        )
+        result.status = "registered"
+
+        async def login_for_key() -> str:
+            if result.client_key:
+                return result.client_key
+            try:
+                result.client_key = await read_client_key(page)
+            except Exception:
+                result.client_key = ""
+            if not result.client_key:
+                try:
+                    result.client_key = await browser_login(page, email, password, mail, args.mail_timeout)
+                except Exception as exc:
+                    result.error = f"已注册成功；读取 ClientKey 失败：{exc}"
+                    print(f"[-] {email}：注册成功，但读取 ClientKey 失败：{exc}", flush=True)
+                    raise
+            result.status = "registered_with_key"
+            return result.client_key
+
+        if args.claim_trial:
+            from trial import claim_trial_rewards
+
+            outcome = await claim_trial_rewards(
+                page,
+                result.client_key,
+                key_provider=login_for_key,
+                api_url=args.api_url,
+                proxy=proxy_server,
+                max_wait=args.trial_wait,
+                captcha_timeout=args.captcha_timeout,
+                log=lambda message, kind="info": print(f"[*] {message}", flush=True),
+            )
+            result.trial_status = outcome.status
+            result.trial_points = outcome.claimed
+            result.trial_balance = outcome.balance
+            result.trial_error = outcome.error
+            print(f"[*] {email}：{outcome.summary}", flush=True)
+        if args.fetch_key and not result.client_key:
+            try:
+                await login_for_key()
+            except Exception:
+                pass
     except Exception as exc:
-        result.status = "dry_run_failed" if args.dry_run else "failed"
+        result.status = "failed"
         result.error = str(exc)
-    else:
-        if args.dry_run:
-            result.status = "dry_run_created"
+    finally:
+        if page is not None:
+            await page.close()
+        await mail.close()
     return result
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="YesCaptcha + iCloud Hide My Email 批量注册机")
+    parser = argparse.ArgumentParser(description="YesCaptcha 批量注册机（本地邮箱清单）")
     parser.add_argument("-n", "--count", type=int, default=1, help="注册数量，默认 1")
     parser.add_argument("--interval", type=float, default=5, help="每个账号之间的间隔秒数")
     parser.add_argument("--mail-timeout", type=int, default=150, help="等待邮件验证码秒数")
@@ -501,63 +617,170 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output", type=Path, default=ROOT / "accounts.csv")
     parser.add_argument("--headless", action="store_true", help="无头浏览器；被 Capcat 拦截时改用有头模式")
     parser.add_argument("--fetch-key", action="store_true", help="注册后登录并读取 ClientKey（登录可能要求二次邮件验证）")
-    parser.add_argument("--dry-run", action="store_true", help="只创建隐私邮箱，不发送注册请求")
-    parser.add_argument("--token", default=env("ICLOUD_API_TOKEN"), help="iCloud Bearer Token，默认读 .env")
-    parser.add_argument("--account-id", default=env("ICLOUD_ACCOUNT_ID"), help="Apple 账号 ID，默认取第一个")
-    parser.add_argument("--icloud-url", default=env("ICLOUD_BASE_URL", "https://icloud.22y.uk"))
+    parser.add_argument(
+        "--claim-trial",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="注册后领取 500 体验点数，完成首个任务后再领 1000 点（首次领取需注册满 10 分钟）",
+    )
+    parser.add_argument("--trial-wait", type=int, default=660, help="等待首次体验点数可领取的最长秒数")
+    parser.add_argument("--dry-run", action="store_true", help="只检查邮箱取件地址，不触发注册")
     parser.add_argument("--yescaptcha-url", default=env("YESCAPTCHA_BASE_URL", "https://yescaptcha.com"))
-    parser.add_argument("--icloud-proxy", default=env("ICLOUD_PROXY"))
+    parser.add_argument("--api-url", default=env("YESCAPTCHA_API_URL", "https://api.yescaptcha.com"))
+    parser.add_argument("--icloud-proxy", default=env("ICLOUD_PROXY"), help="取件地址请求使用的代理")
     parser.add_argument("--yescaptcha-proxy", default=env("YESCAPTCHA_PROXY"))
+    parser.add_argument("--proxy-api", default=env("PROXY_ROTATE_URL"), help="每次注册前提取一个新代理的 API")
+    parser.add_argument(
+        "--proxy-scheme",
+        default=env("PROXY_EXTRACT_SCHEME", DEFAULT_EXTRACT_SCHEME),
+        choices=["http", "https", "socks5", "socks5h"],
+        help="提取结果的代理协议，默认 socks5",
+    )
     args = parser.parse_args()
     if args.count < 1:
         parser.error("--count 必须大于 0")
     args.headless = args.headless or env("HEADLESS", "false").lower() in {"1", "true", "yes"}
+    args.fetch_key = args.fetch_key or args.claim_trial
     return args
 
 
 async def main() -> int:
     args = parse_args()
-    mail: ICloudMail | None = None
+    from mailbox_store import available_mailboxes, bind_result, release_registering, sync_accounts_csv, update_mailbox
+
+    mailboxes = available_mailboxes(args.count)
+    if not mailboxes:
+        print("[-] 邮箱清单中没有可用邮箱：请先导入包含 email、pickup_url 的 CSV。", file=sys.stderr)
+        return 1
+    total = len(mailboxes)
+    if total < args.count:
+        print(f"[*] 仅找到 {total} 个可用邮箱，本次注册 {total} 个（请求 {args.count} 个）。", flush=True)
+
+    if args.dry_run:
+        for mailbox in mailboxes:
+            mail = PickupMail(mailbox.get("pickup_url", ""), args.icloud_proxy)
+            try:
+                messages = await mail.messages()
+                print(f"[*] {mailbox['email']}：取件地址可用，收件箱 {len(messages)} 封", flush=True)
+            except Exception as exc:
+                print(f"[-] {mailbox['email']}：{exc}", flush=True)
+            finally:
+                await mail.close()
+                update_mailbox(mailbox["email"], status="")
+        return 0
+
     successes = 0
     try:
-        mail = ICloudMail(args.token, args.account_id, args.icloud_url, args.icloud_proxy)
-        account_id = await mail.select_account()
-        print(f"[*] iCloud Apple 账号：{account_id}", flush=True)
         async with async_playwright() as p:
             executable = os.getenv("CHROMIUM_PATH") or await find_chromium()
-            launch: dict[str, Any] = {"headless": args.headless, "args": ["--disable-blink-features=AutomationControlled"]}
-            if executable:
-                launch["executable_path"] = executable
-            if args.yescaptcha_proxy:
-                launch["proxy"] = {"server": args.yescaptcha_proxy}
-            browser = await p.chromium.launch(**launch)
-            try:
-                for index in range(args.count):
-                    print(f"\n[{index + 1}/{args.count}] 创建隐私邮箱……", flush=True)
-                    result = await register_one(mail, browser, args)
-                    save_result(result, args.output)
-                    if result.status in {"failed", "dry_run_failed"}:
-                        print(f"[-] {result.email}：{result.error}", flush=True)
-                    else:
-                        successes += 1
-                        print(f"[+] {result.email}：{result.status}，密码 {result.password}", flush=True)
-                        if result.client_key:
-                            print(f"    ClientKey：{result.client_key}", flush=True)
-                    if index + 1 < args.count:
-                        await asyncio.sleep(args.interval)
-            finally:
-                await browser.close()
+            base_args = ["--disable-blink-features=AutomationControlled"]
+            used_exits: set[str] = set()
+
+            async def finish_one(index: int, mailbox: dict[str, Any], result: Result) -> None:
+                nonlocal successes
+                bind_result(result)
+                sync_accounts_csv(args.output)
+                if result.status == "failed":
+                    print(f"[-] {result.email}：{result.error}", flush=True)
+                else:
+                    successes += 1
+                    print(f"[+] {result.email}：{result.status}，密码 {result.password}", flush=True)
+                    if result.client_key:
+                        print(f"    ClientKey：{result.client_key}", flush=True)
+                if index + 1 < total:
+                    await asyncio.sleep(args.interval)
+
+            async def dynamic_browser(label: str) -> tuple[Browser, dict[str, str] | None]:
+                """每次注册前提取新代理，校验出口 IP 且不与本批重复。"""
+                last_error = ""
+                for attempt in range(1, 6):
+                    try:
+                        server = await fetch_extract_proxy(args.proxy_api, args.proxy_scheme)
+                    except Exception as exc:
+                        last_error = str(exc)
+                        print(f"[-] {label} 第 {attempt}/5 次提取代理失败：{exc}", flush=True)
+                        await asyncio.sleep(1)
+                        continue
+                    proxy = playwright_proxy(
+                        server,
+                        env("PROXY_USERNAME"),
+                        env("PROXY_PASSWORD"),
+                        scheme=args.proxy_scheme,
+                    )
+                    launch: dict[str, Any] = {
+                        "headless": args.headless,
+                        "args": base_args + browser_proxy_args(proxy, env("PROXY_DOH_URL")),
+                    }
+                    if executable:
+                        launch["executable_path"] = executable
+                    if proxy:
+                        launch["proxy"] = proxy
+                    browser: Browser | None = None
+                    try:
+                        browser = await p.chromium.launch(**launch)
+                        exit_ip = await browser_exit_ip(browser)
+                        if exit_ip in used_exits:
+                            last_error = f"出口重复：{exit_ip}"
+                            print(f"[*] {label} 第 {attempt}/5 次提取到重复出口 {exit_ip}，重新提取", flush=True)
+                            await browser.close()
+                            continue
+                        used_exits.add(exit_ip)
+                        print(f"[*] {label} 本次出口：{mask_proxy(server)} → {exit_ip}", flush=True)
+                        return browser, proxy
+                    except Exception as exc:
+                        last_error = str(exc)
+                        print(f"[-] {label} 第 {attempt}/5 次代理不可用（{mask_proxy(server)}）：{exc}", flush=True)
+                        if browser is not None:
+                            await browser.close()
+                        await asyncio.sleep(1)
+                raise RuntimeError(f"连续 5 次未拿到可用代理：{last_error}")
+
+            if args.proxy_api:
+                for index, mailbox in enumerate(mailboxes):
+                    print(f"\n[{index + 1}/{total}] {mailbox['email']}：开始注册……", flush=True)
+                    browser: Browser | None = None
+                    try:
+                        browser, proxy = await dynamic_browser(mailbox["email"])
+                        result = await register_one(
+                            browser,
+                            args,
+                            mailbox,
+                            proxy=(proxy or {}).get("server", ""),
+                        )
+                    finally:
+                        if browser is not None:
+                            await browser.close()
+                    await finish_one(index, mailbox, result)
+            else:
+                launch = {"headless": args.headless, "args": list(base_args)}
+                if executable:
+                    launch["executable_path"] = executable
+                if args.yescaptcha_proxy:
+                    proxy = playwright_proxy(
+                        args.yescaptcha_proxy,
+                        env("PROXY_USERNAME"),
+                        env("PROXY_PASSWORD"),
+                        scheme="http",
+                    )
+                    launch["proxy"] = proxy
+                    launch["args"] += browser_proxy_args(proxy, env("PROXY_DOH_URL"))
+                browser = await p.chromium.launch(**launch)
+                try:
+                    for index, mailbox in enumerate(mailboxes):
+                        print(f"\n[{index + 1}/{total}] {mailbox['email']}：开始注册……", flush=True)
+                        result = await register_one(browser, args, mailbox)
+                        await finish_one(index, mailbox, result)
+                finally:
+                    await browser.close()
     except KeyboardInterrupt:
-        print("\n已停止；已完成的结果在 accounts.csv。", file=sys.stderr)
+        print("\n已停止；已完成的结果已绑定到邮箱清单。", file=sys.stderr)
         return 130
     except Exception as exc:
+        release_registering([mailbox["email"] for mailbox in mailboxes])
         print(f"[-] {exc}", file=sys.stderr)
         return 1
-    finally:
-        if mail is not None:
-            await mail.close()
-    print(f"\n完成：{successes}/{args.count}，结果：{args.output.resolve()}")
-    return 0 if successes == args.count else 2
+    print(f"\n完成：{successes}/{total}，结果：{args.output.resolve()}")
+    return 0 if successes == total else 2
 
 
 if __name__ == "__main__":

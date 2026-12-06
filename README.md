@@ -1,87 +1,85 @@
-# YesCaptcha 批量注册机
+# YesCaptcha 批量注册机（本地邮箱清单）
 
-通过 `icloud.22y.uk` 的 iCloud Hide My Email 创建真实隐私邮箱，用 Playwright 完成 YesCaptcha 注册页的 Capcat 人机验证，再自动读取邮件验证码完成注册。
+用导入的 iCloud 隐私邮箱和取件地址完成 YesCaptcha 注册：Playwright 自动通过 Capcat 人机验证，从取件地址读取验证码，注册、ClientKey、体验点等状态都会绑定回对应的邮箱记录。
+
+不再从浏览器或 iCloud 管理台同步邮箱，也不需要 `ICLOUD_API_TOKEN`。
 
 ## 准备
 
-1. 在 [iCloud HME 管理台](https://icloud.22y.uk/)添加并登录 Apple 账号。
-2. 在管理台「设置 → API 访问配置」复制 **Bearer Token**（不是 Apple 密码）。Token 和账号 ID 只会发往所配置的 `ICLOUD_BASE_URL`。
-3. 安装依赖：
+1. 安装依赖（任选其一）：
 
-```powershell
-cd D:\workspace\yescaptcha-register
+```bash
 python -m pip install -r requirements.txt
 python -m playwright install chromium
-Copy-Item .env.example .env
 ```
 
-4. 编辑 `.env`，填入 `ICLOUD_API_TOKEN`；`ICLOUD_ACCOUNT_ID` 可留空，程序会使用第一个 Apple 账号。
+2. 准备邮箱清单 `mailboxes.csv`，至少包含两列：
+
+```csv
+email,pickup_url,label
+01_demo@icloud.com,https://icloud.22y.uk/api/pickup/<token>,自动创建 1
+02_demo@icloud.com,https://icloud.22y.uk/api/pickup/<token>,
+```
+
+`label`、`active` 可选；`active=False` 的邮箱不会被注册。也可以用 JSON（顶层数组或 `{"mailboxes": [...]}`）导入。
 
 ## 使用
 
 ### 可视化控制台（推荐）
 
-```powershell
-cd D:\workspace\yescaptcha-register
+```bash
 python web_app.py
 ```
 
-浏览器自动打开 `http://127.0.0.1:8765`。控制台会只读扫描本机 Chrome / Edge 的 localStorage，找到 `icloud-prime.api-token`，再调用 iCloud 管理台接口读取 Apple 账号和隐私邮箱别名。
+浏览器自动打开 `http://127.0.0.1:8765`。
 
-- **从浏览器同步邮箱**：重新读取浏览器 Token、账号和邮箱列表。
-- **Apple 账号**：切换账号时自动加载对应隐私邮箱。
-- **邮箱 / 取件地址**：完整导入到 `mailboxes.json` 和 `mailboxes.csv`，可搜索、复制取件地址、导出 CSV；不需要单独管理 Token。
-- **代理出口**：YesCaptcha 浏览器和 iCloud API 可分别设置 HTTP / HTTPS / SOCKS5 代理，支持用户名、密码及可选切换出口 API。保存后可测试连通性。
-- **开始注册**：在独立 Chromium 中完成 Capcat，实时显示日志和注册结果。
-- **导出 CSV**：下载所有已保存的注册结果。
+- **导入邮箱 CSV**：选择本地 CSV / JSON，按邮箱去重合并；已注册状态不会被导入文件覆盖。
+- **邮箱 / 取件地址**：每个邮箱显示取件地址和注册状态（未注册 / 注册中 / 注册成功 / 失败）以及体验点。失败或卡住的邮箱可在卡片上点「重试」恢复为未注册。
+- **开始注册**：按清单顺序取用启用、未注册且有取件地址的邮箱；实际数量受可用邮箱限制。注册结果会立即绑定到邮箱并写入 `accounts.csv`。
+- **账号操作栏**：每个注册成功的账号都有「领 500」「领 1000」两个按钮。领取 500 成功后才会解锁 1000；结果实时绑定回邮箱并写回 `accounts.csv`。
+- **导出**：`mailboxes.csv` 是完整邮箱清单；`accounts.csv` 是注册账号汇总（含 ClientKey 与体验点）。
+- **代理出口**：YesCaptcha 与取件接口可分别配置固定代理。
+- **动态提取出口**：填写「提取 / 切换出口 API」后，每个账号注册或领取前都会调用一次，拿到新代理并先检测出口 IP；同一批内出口重复或代理不可用会自动重试。Novproxy 白名单提取示例：`https://white.novproxy.com/white/api?region=Rand&num=1&time=30&format=1&type=txt&protocol=socks5`（`time` 单位为分钟，建议 ≥ 注册耗时）。SOCKS5 会自动给 Chromium 加 DoH 参数，避免本机 Clash/Surge 的 fake-ip 导致 HTTPS 失败。
 
-浏览器数据库只读，不需要关闭正在使用的 Chrome。Token 写入本地 `.env` 后仍可由命令行复用；网页服务只监听 `127.0.0.1`。
-
-代理配置示例：
-
-```env
-YESCAPTCHA_PROXY=http://127.0.0.1:7897
-ICLOUD_PROXY=
-PROXY_USERNAME=
-PROXY_PASSWORD=
-PROXY_ROTATE_URL=
-```
-
-`PROXY_USERNAME` / `PROXY_PASSWORD` 同时应用于两个有认证需求的代理。留空代理地址即为直连。已实测 YesCaptcha 通过本机 `7897` 代理返回 HTTP 200，iCloud 直连返回 HTTP 200。
-
-若控制台未读到配置，先在本机 Chrome 打开并登录 `https://icloud.22y.uk/`，再点击“从浏览器同步邮箱”。
+旧版从 iCloud 同步下来的邮箱、取件地址和账号状态已备份在 `backup/icloud-sync-*/`，并已迁移到新的邮箱清单中。
 
 ### 命令行
 
-```powershell
-# 先注册 1 个；浏览器窗口中会自动点击 Capcat
+```bash
+# 从邮箱清单取 1 个未注册邮箱，注册并领取体验点
 python register.py -n 1
 
-# 批量注册 5 个，每批间隔 8 秒，并尝试读取 ClientKey
-python register.py -n 5 --interval 8 --fetch-key
+# 连续注册 5 个，间隔 8 秒
+python register.py -n 5 --interval 8
 
-# 只测试 Token 和隐私邮箱创建，不触发 YesCaptcha 注册
-python register.py --dry-run
+# 只检查前 3 个邮箱的取件地址是否可用，不触发注册
+python register.py -n 3 --dry-run
 
-# 无头模式（若 Capcat 拦截，改回有头模式）
-python register.py -n 3 --headless
+# 不领取体验点
+python register.py -n 1 --no-claim-trial
 ```
 
-结果追加到 `accounts.csv`：邮箱、随机密码、昵称、状态、ClientKey（成功读取时）、失败原因。每个账号结束后立即保存，中断不丢已完成结果。
+可用参数：`--mail-timeout`、`--captcha-timeout`、`--trial-wait`、`--fetch-key`、`--headless`、`--yescaptcha-proxy`、`--proxy-api`（动态提取 API）、`--proxy-scheme`（默认 `socks5`）、`--icloud-proxy`（取件代理）、`--output`。
 
-## 实际流程与限制
+## 流程与限制
 
-- REA 对 2026-12-04 的站点 bundle 还原出以下接口：`/api/create`、`/api/inbox`、`/api/messages`，以及 `/api/v1/auth/send-code`、`/api/v1/auth/register`。
-- YesCaptcha 的 POST 请求带同源 Cookie 和 `X-CSRF-Token`；注册参数为 `email/code/username/password/captcha_token/lang`。
-- Capcat 的 token 由真实 Chromium 完成挑战后取得。若提示 `instr_blocked`，请用默认的有头模式、更换出口网络或稍后重试；本机无头浏览器实测会遇到此拦截，有头模式能完成挑战。
-- 注册提交时与官网一致复用 Capcat token；若服务端要求重新验证，重试该账号即可。
-- `--fetch-key` 会额外登录；若 YesCaptcha 要求首次登录邮件二次验证，CSV 会保留 `registered`，不会伪报已获取 ClientKey。
-- 默认串行创建及注册，避免 Capcat 和邮箱接口限流。不要在同一 Apple 账号上同时跑多个实例。
-- 未提供 Token 时，无法在本机替你创建真实账号；`--dry-run` 也会真实创建一个隐私别名。
+- 取件地址返回邮件摘要（主题、时间、预览）。YesCaptcha 验证码在邮件主题中（如 `215908 是你的 YesCaptcha 验证码`），因此不需要 iCloud API Token。
+- 注册与登录都复用同一浏览器会话；登录若触发邮件二次验证，同样从取件地址读取新验证码，并跳过发码前的旧邮件。
+- 体验点接口：`GET /api/v1/trial` 返回 `stage`（`first` / `second` / `contact`）；`POST /api/v1/trial/claim` 领取。首次领取要求注册满 10 分钟并通过 Capcat，第二次领取要求账户已有一次成功任务；`contact` 表示需联系客服，程序记录原因后跳过。
+- 初始化调用使用 `ImageToTextTaskOcrBase`（同步，2 点/次）：程序生成白底黑字图片提交，任务成功后领取剩余的 1000 点。API 节点用 `YESCAPTCHA_API_URL` 配置；也可用 `YESCAPTCHA_INIT_IMAGE` 指定本地图片。
+- 注册提交带同源 Cookie 和 `X-CSRF-Token`，注册参数为 `email/code/username/password/captcha_token/lang`。
+- Capcat 使用真实 Chromium 完成挑战；若提示 `instr_blocked`，请使用有头模式、更换出口网络或稍后重试。
+- 默认串行执行，避免 Capcat 和取件接口限流。
+
+## 已知问题
+
+- **账号环境问题尚未完全解决**：即使使用代理轮换，Capcat 仍可能按出口 IP、ASN 或浏览器环境触发 `rate_limited` / `instr_blocked`。程序会记录失败原因并允许重试，但不能保证每个账号都能通过。
+- **领取试用金取决于自身网络环境**：500 / 1000 点能否领取，取决于本机网络、代理出口质量以及 Capcat 当前的风控状态；代理被限流、节点失效或出口重复时，领取可能失败。
+- 代理提取 API 只负责更换出口 IP，不能绕过 YesCaptcha / Capcat 的账号侧限制；遇到持续失败时，请更换网络、代理地区或稍后再试。
 
 ## 测试
 
-```powershell
+```bash
 python -m unittest -v
-python -m py_compile register.py
+python -m py_compile register.py web_app.py mailbox_store.py trial.py
 ```

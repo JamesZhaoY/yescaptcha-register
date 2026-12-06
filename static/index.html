@@ -9,47 +9,50 @@
 <body>
   <main class="app">
     <header class="topbar">
-      <div class="brand"><span class="brand-mark">Y</span><div><h1>YesCaptcha 注册机</h1><p>iCloud Hide My Email · 本地自动化</p></div></div>
+      <div class="brand"><span class="brand-mark">Y</span><div><h1>YesCaptcha 注册机</h1><p>本地邮箱清单 · 自动化注册</p></div></div>
       <div class="local"><span class="status-dot"></span>本地控制台 <code>127.0.0.1</code></div>
     </header>
 
     <section class="hero">
-      <div><span class="eyebrow">BROWSER CONNECTED</span><h2>从你的浏览器，开始批量注册。</h2><p>自动读取本机 Chrome / Edge 中的 iCloud 管理台凭据，创建隐私邮箱、接收验证码并完成注册。</p></div>
-      <button id="sync" class="button secondary"><span>↻</span> 从浏览器同步邮箱</button>
+      <div><span class="eyebrow">LOCAL MAILBOX LIST</span><h2>导入邮箱，开始批量注册。</h2><p>邮箱与取件地址都从本地 CSV 导入；注册、登录、体验点状态会自动绑定回对应邮箱。</p></div>
+      <button id="import-mailboxes" class="button secondary"><span>↑</span> 导入邮箱 CSV</button>
+      <input id="mailbox-file" type="file" accept=".csv,.json,text/csv,application/json" hidden />
     </section>
 
     <div class="layout">
       <div class="main-column">
         <section class="card source-card">
-          <div class="section-heading"><h3>邮箱初始化</h3><span id="source-badge" class="badge waiting">等待同步</span></div>
+          <div class="section-heading"><h3>邮箱清单</h3><span id="source-badge" class="badge waiting">等待导入</span></div>
           <div class="source-grid">
-            <div><label>连接方式</label><strong id="source-name">本地 Chrome / Edge</strong><small id="source-profile">只读 localStorage，不修改浏览器数据</small></div>
-            <div><label>初始化结果</label><strong id="token">—</strong><small id="import-time">邮箱与取件地址保存到本地清单</small></div>
-            <div><label>Apple 账号</label><select id="account"><option value="">同步后选择账号</option></select><small id="account-detail">读取账号与隐私邮箱列表</small></div>
+            <div><label>数据来源</label><strong id="source-name">本地邮箱清单</strong><small>邮箱与取件地址均来自导入的 CSV / JSON</small></div>
+            <div><label>邮箱总数</label><strong id="token">—</strong><small id="import-time">导入后保存到 mailboxes.csv</small></div>
+            <div><label>注册进度</label><strong id="mailbox-progress">—</strong><small>注册状态绑定在邮箱记录上</small></div>
           </div>
         </section>
 
         <section class="card proxy-card">
-          <div class="section-heading"><h3>代理出口</h3><span class="muted">两项可独立配置，留空为直连</span></div>
+          <div class="section-heading"><h3>代理出口</h3><span class="muted">固定代理留空直连 · 提取 API 按账号轮换</span></div>
           <div class="proxy-grid">
             <label>YesCaptcha 注册出口<input id="ycProxy" type="text" placeholder="http://127.0.0.1:7890" /></label>
-            <label>iCloud 接口出口<input id="mailProxy" type="text" placeholder="http://127.0.0.1:7890" /></label>
+            <label>取件接口出口<input id="mailProxy" type="text" placeholder="http://127.0.0.1:7890" /></label>
             <label>代理用户名（可选）<input id="proxyUser" type="text" autocomplete="off" /></label>
             <label>代理密码（可选）<input id="proxyPassword" type="password" autocomplete="new-password" /></label>
+            <label>提取代理协议<select id="proxyScheme"><option value="socks5">SOCKS5</option><option value="http">HTTP</option><option value="https">HTTPS</option></select></label>
           </div>
-          <label class="rotate-label">切换出口 API（可选）<input id="rotateUrl" type="url" placeholder="https://你的代理服务商/切换IP接口" /></label>
+          <label class="rotate-label">提取 / 切换出口 API（可选）<input id="rotateUrl" type="url" placeholder="每次任务前调用，返回 ip:port 或完整代理地址" /></label>
           <div class="proxy-actions"><button id="save-proxy" class="button secondary">保存代理</button><button id="test-proxy" class="button secondary">测试连通性</button><span id="proxy-result" class="muted">支持 HTTP / HTTPS / SOCKS5</span></div>
+          <p class="proxy-note">账号环境问题尚未完全解决：Capcat 可能按出口 IP 限流；领取试用金是否成功取决于你自身的网络 / 代理环境。</p>
         </section>
 
         <section class="card config-card">
-          <div class="section-heading"><h3>注册设置</h3><span class="muted">串行执行，降低限流概率</span></div>
+          <div class="section-heading"><h3>注册设置</h3><span class="muted">串行执行，数量受可用邮箱限制</span></div>
           <div class="form-grid">
             <label>注册数量<input id="count" type="number" value="3" min="1" max="100" /></label>
             <label>账号间隔（秒）<input id="interval" type="number" value="5" min="0" max="600" /></label>
             <label>邮件超时（秒）<input id="mailTimeout" type="number" value="150" min="30" max="600" /></label>
             <label>验证超时（秒）<input id="captchaTimeout" type="number" value="90" min="20" max="300" /></label>
           </div>
-          <div class="options"><label><input id="headless" type="checkbox" /> 无头浏览器</label><label><input id="fetchKey" type="checkbox" /> 注册后读取 ClientKey</label><label><input id="reuseMailboxes" type="checkbox" /> 优先使用已导入邮箱</label></div>
+          <div class="options"><label><input id="headless" type="checkbox" /> 无头浏览器</label><label><input id="fetchKey" type="checkbox" /> 注册后读取 ClientKey</label><span class="muted">体验点在下方账号操作栏逐个领取</span></div>
           <div class="actions"><button id="start" class="button primary">开始注册 <span>→</span></button><button id="stop" class="button stop" disabled>当前账号后停止</button><span id="run-state" class="muted">准备就绪</span></div>
         </section>
 
@@ -63,16 +66,16 @@
         <section class="card">
           <div class="section-heading"><h3>邮箱 / 取件地址</h3><span id="alias-count" class="count">0</span></div>
           <input id="aliasSearch" class="alias-search" type="search" placeholder="搜索邮箱……" />
-          <div id="aliases" class="alias-list"><div class="empty">同步后显示已有别名</div></div>
-          <a class="mailbox-export text-button" href="/api/mailboxes/export" download="mailboxes.csv">导出完整清单 ↓</a>
+          <div id="aliases" class="alias-list"><div class="empty">导入邮箱清单后显示</div></div>
+          <a class="mailbox-export text-button" href="/api/mailboxes/export" download="mailboxes.csv">导出邮箱清单 ↓</a>
         </section>
-        <section class="tip"><span>✦</span><div><strong>首次使用建议</strong><p>保持有头模式。Capcat 弹出验证窗口时会自动完成，若遇到环境拦截，可切换网络后重试。</p></div></section>
+        <section class="tip"><span>✦</span><div><strong>首次使用建议</strong><p>先导入包含 email、pickup_url 的 CSV。注册时按清单顺序取用未注册邮箱；失败的邮箱可在卡片上点“重试”。</p></div></section>
       </aside>
     </div>
 
     <section class="card results-card">
-      <div class="section-heading"><h3>注册结果</h3><a class="text-button" href="/api/export" download="yescaptcha-accounts.csv">导出 CSV ↓</a></div>
-      <div class="table-wrap"><table><thead><tr><th>邮箱</th><th>密码</th><th>状态</th><th>ClientKey / 说明</th></tr></thead><tbody id="results"><tr><td colspan="4" class="empty">注册结果会实时显示在这里</td></tr></tbody></table></div>
+      <div class="section-heading"><h3>注册结果</h3><div class="result-actions"><a class="text-button" href="/api/export" download="yescaptcha-accounts.csv">导出 CSV ↓</a></div></div>
+      <div class="table-wrap"><table><thead><tr><th>邮箱</th><th>密码</th><th>状态</th><th>体验点</th><th>ClientKey / 说明</th><th>操作</th></tr></thead><tbody id="results"><tr><td colspan="6" class="empty">注册结果会实时显示在这里</td></tr></tbody></table></div>
     </section>
     <footer>YesCaptcha Register · 数据保存在本机，不上传到第三方控制台</footer>
   </main>
