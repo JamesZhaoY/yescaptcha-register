@@ -24,6 +24,7 @@ from proxy_config import (
     DEFAULT_EXTRACT_SCHEME,
     browser_exit_ip,
     browser_proxy_args,
+    browser_proxy_supported,
     fetch_extract_proxy,
     mask_proxy,
     playwright_proxy,
@@ -707,6 +708,9 @@ async def main() -> int:
                         env("PROXY_PASSWORD"),
                         scheme=args.proxy_scheme,
                     )
+                    ok, reason = browser_proxy_supported(proxy)
+                    if not ok:
+                        raise RuntimeError(reason)
                     launch: dict[str, Any] = {
                         "headless": args.headless,
                         "args": base_args + browser_proxy_args(proxy, env("PROXY_DOH_URL")),
@@ -762,6 +766,9 @@ async def main() -> int:
                         env("PROXY_PASSWORD"),
                         scheme="http",
                     )
+                    ok, reason = browser_proxy_supported(proxy)
+                    if not ok:
+                        raise RuntimeError(reason)
                     launch["proxy"] = proxy
                     launch["args"] += browser_proxy_args(proxy, env("PROXY_DOH_URL"))
                 browser = await p.chromium.launch(**launch)

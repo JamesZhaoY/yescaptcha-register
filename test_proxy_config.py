@@ -5,6 +5,7 @@ from unittest.mock import patch
 from proxy_config import (
     ProxyError,
     browser_proxy_args,
+    browser_proxy_supported,
     fetch_extract_proxy,
     normalize_proxy_server,
     playwright_proxy,
@@ -47,6 +48,22 @@ class ProxyConfigTests(unittest.TestCase):
     def test_playwright_proxy_uses_requested_scheme(self):
         proxy = playwright_proxy("1.2.3.4:5678", scheme="socks5")
         self.assertEqual(proxy, {"server": "socks5://1.2.3.4:5678"})
+
+    def test_playwright_proxy_splits_embedded_credentials(self):
+        proxy = playwright_proxy("socks5h://user%40mail:pw@1.2.3.4:5678", scheme="socks5")
+        self.assertEqual(proxy, {"server": "socks5://1.2.3.4:5678", "username": "user@mail", "password": "pw"})
+
+    def test_playwright_proxy_keeps_explicit_credentials(self):
+        proxy = playwright_proxy("http://gate.example:1080", "user", "pass", scheme="http")
+        self.assertEqual(proxy, {"server": "http://gate.example:1080", "username": "user", "password": "pass"})
+
+    def test_browser_proxy_supported_rejects_authenticated_socks5(self):
+        ok, reason = browser_proxy_supported({"server": "socks5://1.2.3.4:1080", "username": "u", "password": "p"})
+        self.assertFalse(ok)
+        self.assertIn("SOCKS5", reason)
+        self.assertEqual(browser_proxy_supported({"server": "http://1.2.3.4:1080", "username": "u", "password": "p"}), (True, ""))
+        self.assertEqual(browser_proxy_supported({"server": "socks5://1.2.3.4:1080"}), (True, ""))
+        self.assertEqual(browser_proxy_supported(None), (True, ""))
 
     def test_browser_proxy_args_adds_doh_for_socks5_only(self):
         args = browser_proxy_args({"server": "socks5://1.2.3.4:5678"}, "https://doh.example/dns-query")

@@ -8,7 +8,7 @@ import json
 import os
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import httpx
 
@@ -114,10 +114,30 @@ def playwright_proxy(
     server = normalize_proxy_server(server, scheme)
     if not server:
         return None
-    result: dict[str, str] = {"server": server}
+    parts = urlsplit(server)
+    host = parts.hostname
+    if not host:
+        return None
+    # 代理地址里内嵌的 user:pass 要拆成 Playwright 的 username/password；
+    # Chromium 不会解析 server URL 里的认证信息。
+    username = username or unquote(parts.username or "")
+    password = password or unquote(parts.password or "")
+    netloc = host + (f":{parts.port}" if parts.port else "")
+    result: dict[str, str] = {
+        "server": urlunsplit((parts.scheme, netloc, parts.path, parts.query, ""))
+    }
     if username:
         result.update({"username": username, "password": password})
     return result
+
+
+def browser_proxy_supported(proxy: dict[str, str] | None) -> tuple[bool, str]:
+    """Chromium 不支持带用户名/密码的 SOCKS5；返回是否可用及原因。"""
+    if not proxy:
+        return True, ""
+    if proxy.get("server", "").lower().startswith("socks5://") and proxy.get("username"):
+        return False, "Chromium 不支持带认证的 SOCKS5 代理；请改用同一网关的 HTTP 代理端口（如 http://host:1080），或使用本地 HTTP→SOCKS5 转发"
+    return True, ""
 
 
 def browser_proxy_args(proxy: dict[str, str] | None, doh_url: str = "") -> list[str]:

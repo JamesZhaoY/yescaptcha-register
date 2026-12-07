@@ -40,7 +40,7 @@
             <label>提取代理协议<select id="proxyScheme"><option value="socks5">SOCKS5</option><option value="http">HTTP</option><option value="https">HTTPS</option></select></label>
           </div>
           <label class="rotate-label">提取 / 切换出口 API（可选）<input id="rotateUrl" type="url" placeholder="每次任务前调用，返回 ip:port 或完整代理地址" /></label>
-          <div class="proxy-actions"><button id="save-proxy" class="button secondary">保存代理</button><button id="test-proxy" class="button secondary">测试连通性</button><span id="proxy-result" class="muted">支持 HTTP / HTTPS / SOCKS5</span></div>
+          <div class="proxy-actions"><button id="save-proxy" class="button secondary">保存代理</button><button id="test-proxy" class="button secondary">测试连通性</button><span id="proxy-result" class="muted">支持 HTTP / HTTPS / SOCKS5；带认证的 SOCKS5 浏览器不可用</span></div>
           <p class="proxy-note">账号环境问题尚未完全解决：Capcat 可能按出口 IP 限流；领取试用金是否成功取决于你自身的网络 / 代理环境。</p>
         </section>
 

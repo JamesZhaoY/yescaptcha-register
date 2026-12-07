@@ -41,6 +41,7 @@ from proxy_config import (
     DEFAULT_EXTRACT_SCHEME,
     browser_exit_ip,
     browser_proxy_args,
+    browser_proxy_supported,
     fetch_extract_proxy,
     mask_proxy,
     playwright_proxy,
@@ -156,12 +157,16 @@ async def launch_browser_with_proxy(
 
     if not extract_url:
         proxy = playwright_proxy(values.get("yescaptcha_proxy", ""), username, password, scheme="http")
+        ok, reason = browser_proxy_supported(proxy)
+        if not ok:
+            raise RuntimeError(reason)
         launch: dict[str, Any] = {"headless": headless, "args": launch_args(proxy)}
         if executable:
             launch["executable_path"] = executable
         if proxy:
             launch["proxy"] = proxy
-            log(f"{label} 浏览器代理：{mask_proxy(proxy['server'])}")
+            auth = " (auth)" if proxy.get("username") else ""
+            log(f"{label} 浏览器代理：{mask_proxy(proxy['server'])}{auth}")
         try:
             browser = await playwright.chromium.launch(**launch)
         except Exception as exc:
@@ -179,6 +184,9 @@ async def launch_browser_with_proxy(
             await asyncio.sleep(1)
             continue
         proxy = playwright_proxy(server, username, password, scheme=scheme)
+        ok, reason = browser_proxy_supported(proxy)
+        if not ok:
+            raise RuntimeError(reason)
         launch = {"headless": headless, "args": launch_args(proxy)}
         if executable:
             launch["executable_path"] = executable
