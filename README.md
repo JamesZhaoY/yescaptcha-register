@@ -41,6 +41,7 @@ python web_app.py
 - **代理出口**：YesCaptcha 与取件接口可分别配置固定代理。
 - **动态提取出口**：填写「提取 / 切换出口 API」后，每个账号注册或领取前都会调用一次，拿到新代理并先检测出口 IP；同一批内出口重复或代理不可用会自动重试。Novproxy 白名单提取示例：`https://white.novproxy.com/white/api?region=Rand&num=1&time=30&format=1&type=txt&protocol=socks5`（`time` 单位为分钟，建议 ≥ 注册耗时）。SOCKS5 会自动给 Chromium 加 DoH 参数，避免本机 Clash/Surge 的 fake-ip 导致 HTTPS 失败。
 - **带账号密码的代理**：Chromium 不支持带认证的 SOCKS5（会报 `ERR_SOCKS_CONNECTION_FAILED`）。请把用户名 / 密码填到独立的「代理用户名 / 代理密码」，并使用同一网关的 HTTP 代理端口（如 `http://gate.example.com:1080`）；程序检测到「SOCKS5 + 认证」会直接给出提示，而不是等浏览器启动失败。
+- **分步日志**：运行日志会记录每个账号的关键步骤——打开注册页、页面加载、Capcat 组件加载、人机验证通过（含耗时）/ 失败原因、发送验证码、收件等待进度、提交注册、登录与人机验证、读取 ClientKey、体验点领取，并给出单账号总耗时。命令行与 Web 控制台使用同一套步骤日志。
 
 旧版从 iCloud 同步下来的邮箱、取件地址和账号状态已备份在 `backup/icloud-sync-*/`，并已迁移到新的邮箱清单中。
 

@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from html import unescape
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 from playwright.async_api import Browser, Error as PlaywrightError, async_playwright
@@ -67,6 +67,24 @@ def ensure_writable_ssl_log() -> None:
 
 
 ensure_writable_ssl_log()
+
+
+StepLogger = Callable[[str, str], None]
+_step_logger: StepLogger | None = None
+
+
+def set_step_logger(logger: StepLogger | None) -> None:
+    """由 Web 控制台注入日志出口；留空时回退到 stdout。"""
+    global _step_logger
+    _step_logger = logger
+
+
+def step(message: str, kind: str = "info") -> None:
+    """注册流程的分步日志：导航、人机验证、取码、提交等每一步都留痕。"""
+    if _step_logger is not None:
+        _step_logger(message, kind)
+    else:
+        print(f"[*] {message}", flush=True)
 
 
 class RegisterError(RuntimeError):
@@ -204,7 +222,10 @@ class PickupMail:
         exclude_keys: set[tuple[str, str]] | None = None,
     ) -> str:
         deadline = time.monotonic() + timeout
+        started = time.monotonic()
+        last_notice = started
         ignored_keys = set(exclude_keys or ()) | self._used_message_keys
+        step(f"{alias}：等待邮件验证码（最多 {timeout} 秒）")
         while time.monotonic() < deadline:
             for message in await self.messages():
                 key = message_key(message)
@@ -217,7 +238,12 @@ class PickupMail:
                 code = extract_code(message)
                 if code:
                     self._mark_used(message)
+                    step(f"{alias}：已收到验证码（用时 {time.monotonic() - started:.0f} 秒）", "success")
                     return code
+            now = time.monotonic()
+            if now - last_notice >= 15:
+                last_notice = now
+                step(f"{alias}：仍在等待验证码（已等待 {now - started:.0f} 秒）")
             await asyncio.sleep(3)
         raise RegisterError(f"等待 {alias} 的验证码超时（{timeout} 秒）")
 
@@ -364,12 +390,22 @@ async def get_captcha_token(browser: Browser, base_url: str, timeout: int = 90) 
         await page.close()
 
 
-async def browser_captcha_page(browser: Browser, base_url: str, timeout: int = 90) -> tuple[Any, str]:
+async def browser_captcha_page(
+    browser: Browser,
+    base_url: str,
+    timeout: int = 90,
+    label: str = "",
+) -> tuple[Any, str]:
     """返回保留打开的注册页面和 Capcat token，让后续请求共享浏览器会话。"""
+    prefix = f"{label}：" if label else ""
     page = await browser.new_page(locale="zh-CN")
     try:
-        await page.goto(base_url.rstrip("/") + "/register", wait_until="domcontentloaded", timeout=60_000)
+        url = base_url.rstrip("/") + "/register"
+        step(f"{prefix}打开注册页 {url}")
+        await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+        step(f"{prefix}注册页已加载（{await page.title()}）")
         widget = page.locator("cap-widget")
+        step(f"{prefix}等待 Capcat 组件加载")
         await widget.wait_for(state="attached", timeout=30_000)
         await widget.evaluate(
             """el => {
@@ -379,16 +415,28 @@ async def browser_captcha_page(browser: Browser, base_url: str, timeout: int = 9
                 el.addEventListener('error', e => window.__capError = e.detail?.message || e.detail?.code || 'Capcat 验证失败');
             }"""
         )
+        step(f"{prefix}已找到 Capcat 组件，触发人机验证（超时 {timeout} 秒）")
+        clicked = time.monotonic()
         await page.locator("cap-widget .captcha-trigger").click(timeout=15_000)
+        step(f"{prefix}已点击人机验证，等待验证结果")
+        last_notice = clicked
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             token = await page.evaluate("window.__capToken")
             error = await page.evaluate("window.__capError")
             if token:
+                step(f"{prefix}Capcat 人机验证通过（用时 {time.monotonic() - clicked:.1f} 秒）", "success")
                 return page, str(token)
             if error:
-                raise RegisterError(f"Capcat 人机验证失败：{capcat_error_text(error)}；可更换网络、用有头模式或换浏览器配置重试")
+                readable = capcat_error_text(error)
+                step(f"{prefix}Capcat 人机验证失败：{readable}", "error")
+                raise RegisterError(f"Capcat 人机验证失败：{readable}；可更换网络、用有头模式或换浏览器配置重试")
+            now = time.monotonic()
+            if now - last_notice >= 15:
+                last_notice = now
+                step(f"{prefix}仍在等待人机验证（已等待 {now - clicked:.0f} 秒）")
             await asyncio.sleep(1)
+        step(f"{prefix}Capcat 人机验证超时（{timeout} 秒）", "error")
         raise RegisterError("Capcat 人机验证超时")
     except Exception:
         await page.close()
@@ -434,21 +482,28 @@ async def browser_api(page: Any, method: str, path: str, payload: dict[str, Any]
     return data
 
 
-async def solve_captcha_on_page(page: Any, timeout: int = 90) -> str:
+async def solve_captcha_on_page(page: Any, timeout: int = 90, label: str = "") -> str:
     """重置并重新求解页面上的 Capcat，供同一会话的登录请求使用。"""
+    prefix = f"{label}：" if label else ""
     widget = page.locator("cap-widget")
     await widget.wait_for(state="attached", timeout=15_000)
     await widget.evaluate("el => { el.reset(); window.__capToken = ''; window.__capError = ''; }")
+    step(f"{prefix}重新触发 Capcat 人机验证（超时 {timeout} 秒）")
+    clicked = time.monotonic()
     await page.locator("cap-widget .captcha-trigger").click(timeout=15_000)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         token = await page.evaluate("window.__capToken")
         error = await page.evaluate("window.__capError")
         if token:
+            step(f"{prefix}Capcat 人机验证通过（用时 {time.monotonic() - clicked:.1f} 秒）", "success")
             return str(token)
         if error:
-            raise RegisterError(f"Capcat 验证失败：{capcat_error_text(error)}")
+            readable = capcat_error_text(error)
+            step(f"{prefix}Capcat 人机验证失败：{readable}", "error")
+            raise RegisterError(f"Capcat 验证失败：{readable}")
         await asyncio.sleep(1)
+    step(f"{prefix}Capcat 人机验证超时（{timeout} 秒）", "error")
     raise RegisterError("Capcat 验证超时")
 
 
@@ -464,14 +519,24 @@ async def read_client_key(page: Any) -> str:
     return _client_key_from(await browser_api(page, "GET", "/key"))
 
 
-async def browser_login(page: Any, email: str, password: str, mail: Any, timeout: int = 150) -> str:
+async def browser_login(
+    page: Any,
+    email: str,
+    password: str,
+    mail: Any,
+    timeout: int = 150,
+    label: str = "",
+) -> str:
     """在注册页面同一会话中登录，必要时处理邮件二次验证，返回 ClientKey。"""
+    prefix = f"{label or email}："
     login_page = page
+    step(f"{prefix}打开登录页")
     await login_page.goto("https://yescaptcha.com/login", wait_until="domcontentloaded", timeout=60_000)
     try:
         state = await browser_api(login_page, "GET", "/auth/login-state")
         token = "dev"
         if state.get("captcha"):
+            step(f"{prefix}登录页需要 Capcat 人机验证")
             widget = login_page.locator("cap-widget")
             await widget.wait_for(state="attached", timeout=20_000)
             await widget.evaluate(
@@ -482,30 +547,43 @@ async def browser_login(page: Any, email: str, password: str, mail: Any, timeout
                     el.addEventListener('error', e => window.__capError = e.detail?.message || 'Capcat 验证失败');
                 }"""
             )
+            clicked = time.monotonic()
             await login_page.locator("cap-widget .captcha-trigger").click(timeout=15_000)
+            step(f"{prefix}已触发登录页人机验证，等待结果")
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 token = await login_page.evaluate("window.__capToken")
                 error = await login_page.evaluate("window.__capError")
                 if token:
+                    step(f"{prefix}登录页 Capcat 验证通过（用时 {time.monotonic() - clicked:.1f} 秒）", "success")
                     break
                 if error:
-                    raise RegisterError(f"登录页 Capcat 验证失败：{capcat_error_text(error)}")
+                    readable = capcat_error_text(error)
+                    step(f"{prefix}登录页 Capcat 验证失败：{readable}", "error")
+                    raise RegisterError(f"登录页 Capcat 验证失败：{readable}")
                 await asyncio.sleep(1)
             else:
+                step(f"{prefix}登录页 Capcat 验证超时（{timeout} 秒）", "error")
                 raise RegisterError("登录页 Capcat 验证超时")
+        else:
+            step(f"{prefix}登录页无需人机验证")
         before_keys = await mail.snapshot_message_keys(email) if hasattr(mail, "snapshot_message_keys") else set()
         sent_after = time.time()
+        step(f"{prefix}提交登录请求")
         data = await browser_api(
             login_page, "POST", "/auth/login",
             {"email": email, "password": password, "captcha_token": token, "lang": "zh"},
         )
         if data.get("stage") != "full":
+            step(f"{prefix}登录需要邮件二次验证")
             code = await mail.wait_code(email, sent_after, timeout, exclude_keys=before_keys)
             await browser_api(login_page, "POST", "/auth/login/verify", {"code": code})
+            step(f"{prefix}登录验证码已提交")
         key = _client_key_from(await browser_api(login_page, "GET", "/key"))
         if not key:
+            step(f"{prefix}登录成功，但响应中没有 ClientKey", "error")
             raise RegisterError("登录成功，但响应中没有 ClientKey")
+        step(f"{prefix}登录成功，已读取 ClientKey", "success")
         return key
     finally:
         pass
@@ -543,13 +621,15 @@ async def register_one(browser: Browser, args: argparse.Namespace, mailbox: dict
     result = Result(now, email, password, username, "created_alias")
     page: Any = None
     try:
-        page, token = await browser_captcha_page(browser, args.yescaptcha_url, args.captcha_timeout)
+        page, token = await browser_captcha_page(browser, args.yescaptcha_url, args.captcha_timeout, label=email)
+        step(f"{email}：请求发送注册验证码")
         before_keys = await mail.snapshot_message_keys(email)
         sent_after = time.time()
         await browser_api(page, "POST", "/auth/send-code", {"email": email, "action": "register", "captcha_token": token})
         result.status = "code_sent"
-        print(f"[*] 验证码已发送至 {email}，等待收件……", flush=True)
+        step(f"{email}：验证码已发送至邮箱，等待收件")
         code = await mail.wait_code(email, sent_after, args.mail_timeout, exclude_keys=before_keys)
+        step(f"{email}：提交注册请求（用户名 {username}）")
         # 与官网行为一致：提交时复用本次 Capcat token。
         await browser_api(
             page,
@@ -558,6 +638,7 @@ async def register_one(browser: Browser, args: argparse.Namespace, mailbox: dict
             {"email": email, "code": code, "username": username, "password": password, "captcha_token": token, "lang": "zh"},
         )
         result.status = "registered"
+        step(f"{email}：注册接口返回成功", "success")
 
         async def login_for_key() -> str:
             if result.client_key:
@@ -568,7 +649,7 @@ async def register_one(browser: Browser, args: argparse.Namespace, mailbox: dict
                 result.client_key = ""
             if not result.client_key:
                 try:
-                    result.client_key = await browser_login(page, email, password, mail, args.mail_timeout)
+                    result.client_key = await browser_login(page, email, password, mail, args.mail_timeout, label=email)
                 except Exception as exc:
                     result.error = f"已注册成功；读取 ClientKey 失败：{exc}"
                     print(f"[-] {email}：注册成功，但读取 ClientKey 失败：{exc}", flush=True)

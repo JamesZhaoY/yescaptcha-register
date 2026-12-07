@@ -109,12 +109,13 @@ async def wait_until_claimable(page: Any, max_wait: int, log: LogFn | None = Non
     await asyncio.sleep(wait + 2)
 
 
-async def solve_trial_captcha(page: Any, timeout: int = 90) -> str:
+async def solve_trial_captcha(page: Any, timeout: int = 90, log: LogFn | None = None) -> str:
     """在已登录页面注入 Capcat 组件并完成验证，返回 token。"""
     config = await browser_api(page, "GET", "/config")
     site_key = str(config.get("capcat_site_key") or "")
     if not site_key:
         raise TrialError("页面配置中没有 Capcat site key")
+    _log(log, f"体验点数：加载 Capcat 组件（site key {site_key[:8]}…），准备人机验证")
     await page.evaluate(
         """async (site) => {
             if (!customElements.get('cap-widget')) {
@@ -148,15 +149,25 @@ async def solve_trial_captcha(page: Any, timeout: int = 90) -> str:
         site_key,
     )
     await page.locator("#__trial_cap .captcha-trigger").click(timeout=15_000)
+    _log(log, f"体验点数：已触发人机验证，等待结果（超时 {timeout} 秒）")
+    clicked = time.monotonic()
+    last_notice = clicked
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         token = await page.evaluate("window.__capToken")
         error = await page.evaluate("window.__capError")
         if token:
+            _log(log, f"体验点数：Capcat 人机验证通过（用时 {time.monotonic() - clicked:.1f} 秒），提交领取请求", "success")
             return str(token)
         if error:
+            _log(log, f"体验点数：Capcat 人机验证失败：{error}", "error")
             raise TrialError(f"Capcat 验证失败：{error}")
+        now = time.monotonic()
+        if now - last_notice >= 15:
+            last_notice = now
+            _log(log, f"体验点数：仍在等待人机验证（已等待 {now - clicked:.0f} 秒）")
         await asyncio.sleep(1)
+    _log(log, f"体验点数：Capcat 人机验证超时（{timeout} 秒）", "error")
     raise TrialError("Capcat 验证超时")
 
 
@@ -173,7 +184,7 @@ async def claim_first_trial(
     attempts = 0
     while attempts < 3:
         attempts += 1
-        token = await solve_trial_captcha(page, captcha_timeout)
+        token = await solve_trial_captcha(page, captcha_timeout, log=log)
         status, data = await browser_fetch(page, "POST", "/trial/claim", {"captcha_token": token})
         if 200 <= status < 300:
             _log(log, f"体验点数：已领取 {FIRST_TRIAL_POINTS} 点", "success")

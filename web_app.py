@@ -50,7 +50,18 @@ from proxy_config import (
     save_config,
     test_proxies,
 )
-from register import PickupMail, Result, YesCaptcha, browser_api, browser_captcha_page, browser_login, find_chromium, make_password, read_client_key
+from register import (
+    PickupMail,
+    Result,
+    YesCaptcha,
+    browser_api,
+    browser_captcha_page,
+    browser_login,
+    find_chromium,
+    make_password,
+    read_client_key,
+    set_step_logger,
+)
 from trial import TrialOutcome, claim_first_reward, claim_second_reward, claim_trial_rewards
 
 
@@ -132,6 +143,10 @@ def log(message: str, kind: str = "info") -> None:
     broadcast("log", item)
 
 
+# register.py 里的导航 / 人机验证 / 取码等分步日志统一写进控制台日志。
+set_step_logger(log)
+
+
 async def launch_browser_with_proxy(
     playwright: Any,
     *,
@@ -173,6 +188,7 @@ async def launch_browser_with_proxy(
             if "EPERM" in str(exc) or "mkdtemp" in str(exc):
                 raise RuntimeError(f"浏览器临时目录不可写，已尝试使用 {RUNTIME_DIR}：{exc}") from exc
             raise
+        log(f"{label}：浏览器已启动（{'无头' if headless else '有头 / Xvfb'}）")
         return browser, proxy, ""
 
     for attempt in range(1, attempts + 1):
@@ -534,7 +550,7 @@ async def run_account_claim(row: dict[str, str], config: AccountClaimConfig) -> 
             try:
                 context = await browser.new_context(locale="zh-CN")
                 page = await context.new_page()
-                client_key = await browser_login(page, email, row.get("password", ""), mail, config.mail_timeout)
+                client_key = await browser_login(page, email, row.get("password", ""), mail, config.mail_timeout, label=email)
                 log(f"{email}：登录成功，开始领取 {label} 点")
                 if stage == "first":
                     outcome = await claim_first_reward(
@@ -599,7 +615,7 @@ async def run_trial_batch(accounts: list[dict[str, str]], config: TrialBatchConf
                     proxy_server = (proxy or {}).get("server", "")
                     context = await browser.new_context(locale="zh-CN")
                     page = await context.new_page()
-                    client_key = await browser_login(page, email, password, mail, config.mail_timeout)
+                    client_key = await browser_login(page, email, password, mail, config.mail_timeout, label=email)
                     log(f"{email}：登录成功，开始领取体验点")
                     outcome = await claim_trial_rewards(
                         page,
@@ -658,6 +674,7 @@ async def run_batch(config: RunConfig) -> None:
                 if STOP_REQUESTED:
                     break
                 log(f"[{index + 1}/{total}] {mailbox['email']}：开始注册")
+                started = time.monotonic()
                 browser = None
                 try:
                     browser, proxy, _ = await launch_browser_with_proxy(
@@ -676,11 +693,12 @@ async def run_batch(config: RunConfig) -> None:
                 updated = bind_result(result)
                 sync_accounts_csv(ROOT / "accounts.csv")
                 broadcast_mailbox(updated)
+                elapsed = time.monotonic() - started
                 if result.status == "failed":
-                    log(f"{result.email}：{result.error}", "error")
+                    log(f"{result.email}：{result.error}（用时 {elapsed:.0f} 秒）", "error")
                 else:
                     successes += 1
-                    log(f"{result.email} 注册成功，密码 {result.password}", "success")
+                    log(f"{result.email} 注册成功，密码 {result.password}（用时 {elapsed:.0f} 秒）", "success")
                 if index + 1 < total and not STOP_REQUESTED:
                     await asyncio.sleep(config.interval)
         log(f"任务完成：成功 {successes}/{total}，结果已绑定到邮箱清单并写入 accounts.csv", "success")
@@ -700,17 +718,24 @@ async def register_web_one(browser: Any, config: RunConfig, mailbox: dict[str, s
     page: Any = None
     yc: YesCaptcha | None = None
     try:
-        log(f"{email}：正在完成 Capcat 人机验证")
-        page, token = await browser_captcha_page(browser, os.getenv("YESCAPTCHA_BASE_URL", "https://yescaptcha.com"), config.captcha_timeout)
+        log(f"{email}：开始完成 Capcat 人机验证")
+        page, token = await browser_captcha_page(
+            browser,
+            os.getenv("YESCAPTCHA_BASE_URL", "https://yescaptcha.com"),
+            config.captcha_timeout,
+            label=email,
+        )
         yc = YesCaptcha(os.getenv("YESCAPTCHA_BASE_URL", "https://yescaptcha.com"), proxy_server)
+        log(f"{email}：请求发送注册验证码")
         before_keys = await mail.snapshot_message_keys(email)
         sent_after = time.time()
         await browser_api(page, "POST", "/auth/send-code", {"email": email, "action": "register", "captcha_token": token})
-        log(f"{email}：验证码已发送，等待邮件")
+        log(f"{email}：验证码已发送至邮箱")
         code = await mail.wait_code(email, sent_after, config.mail_timeout, exclude_keys=before_keys)
-        log(f"{email}：已读取验证码，提交注册")
+        log(f"{email}：已读取验证码，提交注册请求（用户名 {username}）")
         await browser_api(page, "POST", "/auth/register", {"email": email, "code": code, "username": username, "password": password, "captcha_token": token, "lang": "zh"})
         result.status = "registered"
+        log(f"{email}：注册接口返回成功", "success")
 
         async def login_for_key() -> str:
             if result.client_key:
@@ -721,7 +746,7 @@ async def register_web_one(browser: Any, config: RunConfig, mailbox: dict[str, s
                 result.client_key = ""
             if not result.client_key:
                 try:
-                    result.client_key = await browser_login(page, email, password, mail, config.mail_timeout)
+                    result.client_key = await browser_login(page, email, password, mail, config.mail_timeout, label=email)
                 except Exception as exc:
                     # 注册已成功，不能因为后续取 Key 失败把整条账号降级为 failed。
                     result.error = f"已注册成功；读取 ClientKey 失败：{exc}"
